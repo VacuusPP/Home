@@ -4,11 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Video to PNG</title>
+<meta name="claude:search" content="A tool that extracts frames from a video or GIF and saves them as PNG images. Options let you reverse the frame order, crop off the last 120 frames, and stop an extraction in progress. Runs in the browser and can download all frames as a ZIP. Also known as a video frame extractor or GIF splitter.">
 <style>
-:root{--bg:#f6f6f4;--card:#fff;--text:#1c1c1a;--muted:#6b6b66;--accent:#3b5bdb;--border:#dcdcd6;--on:#fff;
+:root{--bg:#f6f6f4;--card:#fff;--text:#1c1c1a;--muted:#6b6b66;--accent:#3b5bdb;--border:#dcdcd6;--on:#fff;--danger:#c92a2a;
 box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--card:#212120;--text:#eeeeea;--muted:#9a9a94;--accent:#7c93ff;--border:#37373a;--on:#101010;color-scheme:dark}}
-:root[data-theme="dark"]{--bg:#161615;--card:#212120;--text:#eeeeea;--muted:#9a9a94;--accent:#7c93ff;--border:#37373a;--on:#101010;color-scheme:dark}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--card:#212120;--text:#eeeeea;--muted:#9a9a94;--accent:#7c93ff;--border:#37373a;--on:#101010;--danger:#ff8787;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#161615;--card:#212120;--text:#eeeeea;--muted:#9a9a94;--accent:#7c93ff;--border:#37373a;--on:#101010;--danger:#ff8787;color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:960px;margin:0 auto;padding:20px 16px 48px}
@@ -20,10 +21,13 @@ p.sub{color:var(--muted);margin:0 0 20px}
 .drop b{color:var(--accent)}
 .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:16px 0}
 label.f{display:flex;align-items:center;gap:8px;color:var(--muted)}
+label.t{display:flex;align-items:center;gap:8px;cursor:pointer;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 12px}
+label.t input{width:18px;height:18px;accent-color:var(--accent);margin:0}
 input[type=number]{width:80px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--text);font:inherit}
 button,a.btn{background:var(--accent);color:var(--on);border:0;border-radius:10px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
 button:disabled{opacity:.5;cursor:default}
 button.sec{background:var(--card);color:var(--text);border:1px solid var(--border)}
+button.stop{background:var(--danger);color:var(--on)}
 .bar{height:8px;background:var(--border);border-radius:4px;overflow:hidden;margin:8px 0}
 .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .1s}
 #status{color:var(--muted);min-height:1.5em}
@@ -39,6 +43,11 @@ button.sec{background:var(--card);color:var(--text);border:1px solid var(--borde
 <h1>Video to PNG</h1>
 <p class="sub">Pick a video or GIF. Works offline. Everything runs in your browser – nothing is uploaded.</p>
 
+<div class="row" style="margin-top:0">
+  <label class="t"><input type="checkbox" id="rev"> Reverse order</label>
+  <label class="t"><input type="checkbox" id="crop"> Crop off last 120 frames</label>
+</div>
+
 <label class="drop" id="drop">
   <input type="file" id="file" accept="video/*,image/gif,.gif">
   <b>Choose a file</b> or drop it here
@@ -51,6 +60,9 @@ button.sec{background:var(--card);color:var(--text);border:1px solid var(--borde
   <span id="hint" style="color:var(--muted);font-size:.85rem"></span>
 </div>
 
+<div class="row" style="margin:8px 0">
+  <button class="stop" id="stop" hidden>Stop extraction</button>
+</div>
 <div class="bar" id="barwrap" hidden><i id="bar"></i></div>
 <div id="status"></div>
 
@@ -65,19 +77,24 @@ button.sec{background:var(--card);color:var(--text);border:1px solid var(--borde
 
 <script>
 const $ = id => document.getElementById(id);
-let frames = [], busy = false, srcName = 'frames', videoURL = null, pending = null;
+const CROP = 120;
+let frames = [], busy = false, running = false, stopFlag = false, srcName = 'frames', videoURL = null;
 
 const pad = n => String(n).padStart(4, '0');
 function setStatus(t){ $('status').textContent = t; }
 function setBar(p){ $('barwrap').hidden = p == null; if (p != null) $('bar').style.width = (p*100)+'%'; }
+function setRun(on){
+  running = busy = on; stopFlag = false;
+  $('stop').hidden = !on; $('stop').disabled = false; $('stop').textContent = 'Stop extraction';
+  $('go').disabled = on;
+}
 
 function clearAll(){
   frames.forEach(f => URL.revokeObjectURL(f.url));
   frames = []; $('grid').innerHTML = ''; $('actions').hidden = true; setBar(null); setStatus('');
 }
 
-async function addFrame(canvas){
-  const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+function pushFrame(blob){
   const name = srcName + '_' + pad(frames.length + 1) + '.png';
   const url = URL.createObjectURL(blob);
   frames.push({name, blob, url});
@@ -86,13 +103,16 @@ async function addFrame(canvas){
   const a = document.createElement('a'); a.href = url; a.download = name; a.textContent = name;
   c.append(img, a); $('grid').append(c);
 }
+const toBlob = canvas => new Promise(r => canvas.toBlob(r, 'image/png'));
+async function addFrame(canvas){ pushFrame(await toBlob(canvas)); }
+
+$('stop').onclick = () => { stopFlag = true; $('stop').disabled = true; $('stop').textContent = 'Stopping…'; };
 
 function onFile(file){
   if (!file || busy) return;
   clearAll();
   srcName = file.name.replace(/\.[^.]+$/, '') || 'frames';
   $('fname').textContent = file.name;
-  pending = file;
   const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
   if (isGif){ $('vopts').hidden = true; runGif(file); }
   else { $('vopts').hidden = false; prepVideo(file); }
@@ -166,16 +186,22 @@ function decodeGif(buf){
 }
 
 async function runGif(file){
-  busy = true;
+  setRun(true);
+  const rev = $('rev').checked, crop = $('crop').checked;
+  let stopped = false;
   try{
     setStatus('Decoding GIF…');
     const {W, H, frames: list} = decodeGif(await file.arrayBuffer());
     if (!list.length) throw new Error('No frames found');
+    const keep = list.length - (crop ? CROP : 0);
+    if (keep < 1) throw new Error('GIF has only ' + list.length + ' frames, so cropping ' + CROP + ' leaves nothing');
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
     const tmp = document.createElement('canvas'), tctx = tmp.getContext('2d');
+    const blobs = [];
     let last = null, saved = null;
-    for (let i = 0; i < list.length; i++){
+    for (let i = 0; i < keep; i++){
+      if (stopFlag){ stopped = true; break; }
       const f = list[i];
       if (last){
         if (last.disp === 2) ctx.clearRect(last.l, last.t, last.w, last.h);
@@ -191,14 +217,16 @@ async function runGif(file){
       tmp.width = f.w; tmp.height = f.h;
       tctx.putImageData(new ImageData(px, f.w, f.h), 0, 0);
       ctx.drawImage(tmp, f.l, f.t);
-      await addFrame(cv);
+      const blob = await toBlob(cv);
+      if (rev) blobs.push(blob); else pushFrame(blob);
       last = f;
-      setBar((i+1)/list.length); setStatus('Frame ' + (i+1) + ' of ' + list.length);
+      setBar((i+1)/keep); setStatus('Frame ' + (i+1) + ' of ' + keep);
       if (i % 5 === 0) await new Promise(r => setTimeout(r));
     }
-    done();
-  }catch(e){ setStatus('Could not decode this GIF: ' + e.message); }
-  busy = false;
+    if (rev) blobs.reverse().forEach(pushFrame);
+    done(stopped);
+  }catch(e){ setBar(null); setStatus('Could not decode this GIF: ' + e.message); }
+  setRun(false);
 }
 
 /* ---------- Video ---------- */
@@ -246,30 +274,38 @@ async function detectFps(){
 
 async function runVideo(){
   if (busy) return;
-  busy = true; $('go').disabled = true; clearAll();
+  setRun(true); clearAll();
+  let stopped = false;
   try{
     vid.pause();
     const fps = Math.max(0.1, parseFloat($('fps').value) || 10);
-    const dur = vid.duration, n = Math.max(1, Math.floor(dur * fps));
-    if (n > 600 && !confirm('This will create ' + n + ' PNGs and may be slow or run out of memory on phones. Continue?')){ busy = false; $('go').disabled = false; return; }
+    const dur = vid.duration, rev = $('rev').checked, crop = $('crop').checked;
+    const total = Math.max(1, Math.floor(dur * fps));
+    const n = total - (crop ? CROP : 0);
+    if (n < 1) throw new Error('Only ' + total + ' frames at ' + fps + ' fps, so cropping ' + CROP + ' leaves nothing');
+    if (n > 600 && !confirm('This will create ' + n + ' PNGs and may be slow or run out of memory on phones. Continue?')) return;
     const cv = document.createElement('canvas'); cv.width = vid.videoWidth; cv.height = vid.videoHeight;
     const ctx = cv.getContext('2d');
-    for (let i = 0; i < n; i++){
+    for (let j = 0; j < n; j++){
+      if (stopFlag){ stopped = true; break; }
+      const i = rev ? n - 1 - j : j;
       const t = Math.min(i / fps + 0.0005, dur - 0.001);
       vid.currentTime = Math.max(0, t);
       await once(vid, 'seeked');
       ctx.drawImage(vid, 0, 0, cv.width, cv.height);
       await addFrame(cv);
-      setBar((i+1)/n); setStatus('Frame ' + (i+1) + ' of ' + n);
+      setBar((j+1)/n); setStatus('Frame ' + (j+1) + ' of ' + n);
     }
-    done();
-  }catch(e){ setStatus('Error: ' + e.message); }
-  busy = false; $('go').disabled = false;
+    done(stopped);
+  }catch(e){ setBar(null); setStatus('Error: ' + e.message); }
+  finally{ setRun(false); }
 }
 
-function done(){
+function done(stopped){
   setBar(null);
-  setStatus(frames.length + ' frames ready. Tap a name to save one, or download everything as a ZIP.');
+  setStatus(stopped
+    ? 'Stopped. ' + frames.length + ' frames kept. Tap a name to save one, or download them as a ZIP.'
+    : frames.length + ' frames ready. Tap a name to save one, or download everything as a ZIP.');
   $('actions').hidden = !frames.length;
 }
 
